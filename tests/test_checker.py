@@ -1,0 +1,297 @@
+import io
+import unittest
+from decimal import Decimal
+from typing import List, Tuple
+from ofx_statement_check.load import InputError, read_text
+from ofx_statement_check.ofx import parse_ofx, parse_amount, valid_ofx_date
+from ofx_statement_check.check import Finding, check_documents
+from ofx_statement_check.report import render
+from ofx_statement_check.cli import main
+
+
+def row(fitid: str = 'A', amount: str = '1', date: str = '20260101', extra: str = '') -> str:
+    return '<STMTTRN><FITID>%s</FITID><TRNAMT>%s</TRNAMT><DTPOSTED>%s</DTPOSTED>%s</STMTTRN>' % (fitid, amount, date, extra)
+
+
+def statement(rows: str, acct: str = 'X', bank: str = 'B', card: bool = False) -> str:
+    if card:
+        return '<CCSTMTRS><CCACCTFROM><ACCTID>%s</ACCTID></CCACCTFROM>%s</CCSTMTRS>' % (acct, rows)
+    return '<STMTRS><BANKACCTFROM><BANKID>%s</BANKID><ACCTID>%s</ACCTID></BANKACCTFROM>%s</STMTRS>' % (bank, acct, rows)
+
+
+def doc(content: str) -> str:
+    return '<OFX>' + content + '</OFX>'
+
+
+def findings(*contents: str) -> List[Finding]:
+    return check_documents([parse_ofx(doc(content)) for content in contents])
+
+
+def kinds(*contents: str) -> List[str]:
+    return [item.kind for item in findings(*contents)]
+
+
+def cli(args: List[str]) -> Tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(args, out, err)
+    return code, out.getvalue(), err.getvalue()
+
+
+class CheckerTests(unittest.TestCase):
+    def test_read_bom_removed(self) -> None:
+        self.assertEqual(read_text('x', lambda p, n: b'\xef\xbb\xbfabc'), 'abc')
+
+    def test_read_not_utf8_raises(self) -> None:
+        with self.assertRaisesRegex(InputError, 'not valid UTF-8'): read_text('x', lambda p, n: b'\xff')
+
+    def test_read_exactly_4194304_bytes_ok(self) -> None:
+        self.assertEqual(len(read_text('x', lambda p, n: b'a' * 4194304)), 4194304)
+
+    def test_read_4194305_bytes_raises(self) -> None:
+        with self.assertRaisesRegex(InputError, 'too large'): read_text('x', lambda p, n: b'a' * n)
+
+    def test_read_oserror_raises(self) -> None:
+        with self.assertRaisesRegex(InputError, 'cannot read file'): read_text('missing-file')
+
+    def test_parse_ok(self) -> None:
+        self.assertEqual(len(parse_ofx(doc(statement(row()))).records), 1)
+
+    def test_parse_doctype_rejected(self) -> None:
+        with self.assertRaisesRegex(InputError, 'DOCTYPE'): parse_ofx('<!DOCTYPE OFX><OFX/>')
+
+    def test_parse_entity_rejected(self) -> None:
+        with self.assertRaisesRegex(InputError, 'ENTITY'): parse_ofx('<!ENTITY x>')
+
+    def test_parse_not_well_formed_sgml_rejected(self) -> None:
+        with self.assertRaisesRegex(InputError, 'not well-formed'): parse_ofx('<OFX><A>1</OFX>')
+
+    def test_parse_root_not_ofx_rejected(self) -> None:
+        with self.assertRaisesRegex(InputError, 'root element'): parse_ofx('<OTHER/>')
+
+    def test_parse_no_statements_ok_no_findings(self) -> None:
+        self.assertEqual(check_documents([parse_ofx('<OFX/>')]), [])
+
+    def test_parse_namespace_prefix_ignored(self) -> None:
+        self.assertEqual(len(parse_ofx('<x:OFX xmlns:x="urn:x"><x:STMTRS/></x:OFX>').statements), 1)
+
+    def test_amount_plain(self) -> None:
+        self.assertEqual(parse_amount('12.50'), Decimal('12.50'))
+
+    def test_amount_negative(self) -> None:
+        self.assertEqual(parse_amount('-1'), Decimal('-1'))
+
+    def test_amount_comma_decimal(self) -> None:
+        self.assertEqual(parse_amount(',5'), Decimal('.5'))
+
+    def test_amount_no_float_rounding(self) -> None:
+        self.assertEqual(parse_amount('0.1') + parse_amount('0.2'), Decimal('0.3'))
+
+    def test_amount_text_rejected(self) -> None:
+        self.assertIsNone(parse_amount('1e2'))
+
+    def test_amount_empty_rejected(self) -> None:
+        self.assertIsNone(parse_amount(''))
+
+    def test_date_yyyymmdd_ok(self) -> None:
+        self.assertTrue(valid_ofx_date('20260101'))
+
+    def test_date_datetime_ok(self) -> None:
+        self.assertTrue(valid_ofx_date('20260101235959'))
+
+    def test_date_fraction_ok(self) -> None:
+        self.assertTrue(valid_ofx_date('20260101235959.123'))
+
+    def test_date_offset_ok(self) -> None:
+        self.assertTrue(valid_ofx_date('20260101[5.5]'))
+
+    def test_date_offset_with_zone_ok(self) -> None:
+        self.assertTrue(valid_ofx_date('20260101[-6:CST]'))
+
+    def test_date_offset_13_rejected(self) -> None:
+        self.assertFalse(valid_ofx_date('20260101[13:XYZ]'))
+
+    def test_date_offset_minus_12_ok(self) -> None:
+        self.assertTrue(valid_ofx_date('20260101[-12]'))
+
+    def test_date_month_13_rejected(self) -> None:
+        self.assertFalse(valid_ofx_date('20261301'))
+
+    def test_date_feb_30_rejected(self) -> None:
+        self.assertFalse(valid_ofx_date('20260230'))
+
+    def test_date_hour_24_rejected(self) -> None:
+        self.assertFalse(valid_ofx_date('20260101240000'))
+
+    def test_date_two_digit_fraction_rejected(self) -> None:
+        self.assertFalse(valid_ofx_date('20260101000000.12'))
+
+    def test_date_empty_rejected(self) -> None:
+        self.assertFalse(valid_ofx_date(''))
+
+    def test_date_finding_names_element_not_value(self) -> None:
+        self.assertEqual(findings(statement(row(date='SECRET')))[0].detail, 'record 1: DTPOSTED is not an OFX date')
+
+    def test_date_outside_dtstart_dtend_not_a_finding(self) -> None:
+        self.assertEqual(kinds(statement('<DTSTART>20260101</DTSTART><DTEND>20260102</DTEND>' + row(date='20260201'))), [])
+
+    def test_missing_acctid_reported(self) -> None:
+        self.assertIn('missing-acctid', kinds(statement(row(), acct='')))
+
+    def test_duplicate_fitid_same_account(self) -> None:
+        self.assertIn('duplicate-fitid', kinds(statement(row() + row())))
+
+    def test_duplicate_fitid_reports_both_record_numbers(self) -> None:
+        self.assertIn('records 1 and 2', findings(statement(row() + row()))[0].detail)
+
+    def test_same_fitid_different_accounts_ok(self) -> None:
+        self.assertEqual(kinds(statement(row()) + statement(row(), acct='Y')), [])
+
+    def test_same_fitid_same_acctid_different_bankid_ok(self) -> None:
+        self.assertEqual(kinds(statement(row()) + statement(row(), bank='C')), [])
+
+    def test_two_statements_same_account_share_scope(self) -> None:
+        self.assertIn('duplicate-fitid', kinds(statement(row()) + statement(row())))
+
+    def test_third_occurrence_reported_against_first(self) -> None:
+        self.assertIn('records 1 and 3', findings(statement(row() * 3))[1].detail)
+
+    def test_missing_fitid_reported(self) -> None:
+        self.assertIn('missing-fitid', kinds(statement(row(fitid=''))))
+
+    def test_missing_fitid_not_a_duplicate(self) -> None:
+        self.assertNotIn('duplicate-fitid', kinds(statement(row(fitid='') * 2)))
+
+    def test_credit_card_account_key(self) -> None:
+        self.assertEqual(parse_ofx(doc(statement(row(), card=True))).statements[0].key, ('', 'X'))
+
+    def test_correction_ok(self) -> None:
+        self.assertEqual(kinds(statement(row() + row('B', extra='<CORRECTFITID>A</CORRECTFITID><CORRECTACTION>REPLACE</CORRECTACTION>'))), [])
+
+    def test_correction_dangling(self) -> None:
+        self.assertIn('dangling-correctfitid', kinds(statement(row(extra='<CORRECTFITID>Z</CORRECTFITID><CORRECTACTION>REPLACE</CORRECTACTION>'))))
+
+    def test_correction_target_in_other_input_file_ok(self) -> None:
+        self.assertNotIn('dangling-correctfitid', kinds(statement(row('B', extra='<CORRECTFITID>A</CORRECTFITID><CORRECTACTION>REPLACE</CORRECTACTION>')), statement(row())))
+
+    def test_correction_target_in_other_account_is_dangling(self) -> None:
+        self.assertIn('dangling-correctfitid', kinds(statement(row('B', extra='<CORRECTFITID>A</CORRECTFITID><CORRECTACTION>REPLACE</CORRECTACTION>')) + statement(row(), acct='Y')))
+
+    def test_correctaction_bad_value(self) -> None:
+        self.assertIn('bad-correctaction', kinds(statement(row(extra='<CORRECTFITID>A</CORRECTFITID><CORRECTACTION>UPDATE</CORRECTACTION>'))))
+
+    def test_correctaction_missing(self) -> None:
+        self.assertIn('bad-correctaction', kinds(statement(row(extra='<CORRECTFITID>A</CORRECTFITID>'))))
+
+    def test_correctaction_delete_ok(self) -> None:
+        self.assertNotIn('bad-correctaction', kinds(statement(row(extra='<CORRECTFITID>A</CORRECTFITID><CORRECTACTION>DELETE</CORRECTACTION>'))))
+
+    def test_record_cannot_correct_itself(self) -> None:
+        self.assertIn('dangling-correctfitid', kinds(statement(row(extra='<CORRECTFITID>A</CORRECTFITID><CORRECTACTION>DELETE</CORRECTACTION>'))))
+
+    def test_loan_sum_ok(self) -> None:
+        self.assertEqual(kinds(statement(row(amount='3', extra='<LOANPMTINFO><PRINAMT>1</PRINAMT><INTAMT>2</INTAMT></LOANPMTINFO>'))), [])
+
+    def test_loan_sum_mismatch_prints_both_values(self) -> None:
+        self.assertIn('sum to 1, TRNAMT is 3', findings(statement(row(amount='3', extra='<LOANPMTINFO><PRINAMT>1</PRINAMT></LOANPMTINFO>')))[0].detail)
+
+    def test_loan_sum_uses_escrow_total_not_components(self) -> None:
+        self.assertEqual(kinds(statement(row(amount='1', extra='<LOANPMTINFO><ESCRWAMT><ESCRWTOTAL>1</ESCRWTOTAL><ESCRWTAX>50</ESCRWTAX></ESCRWAMT></LOANPMTINFO>'))), [])
+
+    def test_loan_sum_decimal_exact_0_1_plus_0_2(self) -> None:
+        self.assertEqual(kinds(statement(row(amount='.3', extra='<LOANPMTINFO><PRINAMT>.1</PRINAMT><INTAMT>.2</INTAMT></LOANPMTINFO>'))), [])
+
+    def test_loan_bad_amount_skips_sum(self) -> None:
+        self.assertEqual(kinds(statement(row(extra='<LOANPMTINFO><PRINAMT>bad</PRINAMT></LOANPMTINFO>'))), ['bad-amount'])
+
+    def test_name_and_payee(self) -> None:
+        self.assertIn('name-and-payee', kinds(statement(row(extra='<NAME>x</NAME><PAYEE/>'))))
+
+    def test_payee_name_child_is_not_a_direct_name(self) -> None:
+        self.assertNotIn('name-and-payee', kinds(statement(row(extra='<PAYEE><NAME>x</NAME></PAYEE>'))))
+
+    def test_name_33_chars_too_long(self) -> None:
+        self.assertIn('name-too-long', kinds(statement(row(extra='<NAME>' + 'x' * 33 + '</NAME>'))))
+
+    def test_name_32_chars_ok(self) -> None:
+        self.assertEqual(kinds(statement(row(extra='<NAME>' + 'x' * 32 + '</NAME>'))), [])
+
+    def test_bad_trnamt(self) -> None:
+        self.assertIn('bad-amount', kinds(statement(row(amount='bad'))))
+
+    def test_compare_identical_overlap_ok(self) -> None:
+        self.assertEqual(kinds(statement(row()), statement(row())), [])
+
+    def test_compare_amount_conflict(self) -> None:
+        self.assertIn('TRNAMT', findings(statement(row()), statement(row(amount='2')))[0].detail)
+
+    def test_compare_date_conflict(self) -> None:
+        self.assertIn('DTPOSTED', findings(statement(row()), statement(row(date='20260201')))[0].detail)
+
+    def test_compare_both_conflict(self) -> None:
+        self.assertIn('TRNAMT and DTPOSTED', findings(statement(row()), statement(row(amount='2', date='20260201')))[0].detail)
+
+    def test_compare_amount_equal_as_decimal(self) -> None:
+        self.assertEqual(kinds(statement(row(amount='1.00')), statement(row(amount='1,0'))), [])
+
+    def test_compare_other_account_not_compared(self) -> None:
+        self.assertEqual(kinds(statement(row()), statement(row(amount='2'), acct='Y')), [])
+
+    def test_compare_fitid_only_in_one_file_ok(self) -> None:
+        self.assertEqual(kinds(statement(row()), statement(row('B'))), [])
+
+    def test_compare_not_run_for_one_file(self) -> None:
+        self.assertNotIn('fitid-conflict', kinds(statement(row())))
+
+    def test_render_no_findings(self) -> None:
+        self.assertEqual(render(['x'], [parse_ofx('<OFX/>')], []), ('summary: 0 findings (1 files, 0 accounts, 0 records)\n', 0))
+
+    def test_render_findings_and_summary(self) -> None:
+        self.assertEqual(render(['x'], [parse_ofx('<OFX/>')], [Finding(0, 'bad-date', 1, 'document: DTX')]), ('x: bad-date: document: DTX\nsummary: 1 findings (1 files, 0 accounts, 0 records)\n', 1))
+
+    def test_sort_order_kind_then_pos(self) -> None:
+        self.assertEqual(kinds(statement(row(fitid='', amount='bad') + row(fitid='', amount='bad'))), ['missing-fitid', 'missing-fitid', 'bad-amount', 'bad-amount'])
+
+    def test_label_escaped_and_cut_to_40(self) -> None:
+        self.assertIn('B/' + 'x' * 38 + '...', findings(statement(row() * 2, acct='x' * 45))[0].detail)
+
+    def test_path_with_control_char_escaped(self) -> None:
+        self.assertTrue(render(['a\nb'], [parse_ofx('<OFX/>')], [Finding(0, 'bad-date', 1, 'x')])[0].startswith('a\\nb:'))
+
+    def test_render_never_prints_values(self) -> None:
+        d = parse_ofx(doc(statement(row(amount='SECRET', date='SECRET')))); self.assertNotIn('SECRET', render(['x'], [d], check_documents([d]))[0])
+
+    def test_cli_clean_exit_0(self) -> None:
+        self.assertEqual(cli(['samples/clean.ofx']), (0, 'summary: 0 findings (1 files, 3 accounts, 6 records)\n', ''))
+
+    def test_cli_bad_exit_1(self) -> None:
+        self.assertEqual(cli(['samples/bad.ofx']), (1, BAD_OUTPUT, ''))
+
+    def test_cli_compare_exit_1(self) -> None:
+        self.assertEqual(cli(['samples/export-a.ofx', 'samples/export-b.ofx']), (1, COMPARE_OUTPUT, ''))
+
+    def test_cli_same_file_twice_exit_0(self) -> None:
+        self.assertEqual(cli(['samples/clean.ofx', 'samples/clean.ofx']), (0, 'summary: 0 findings (2 files, 3 accounts, 12 records)\n', ''))
+
+    def test_cli_no_args(self) -> None:
+        self.assertEqual(cli([]), (2, '', 'error: expected one or two FILE paths\n'))
+
+    def test_cli_three_paths(self) -> None:
+        self.assertEqual(cli(['a', 'b', 'c']), (2, '', 'error: expected one or two FILE paths\n'))
+
+    def test_cli_dash_path(self) -> None:
+        self.assertEqual(cli(['-x']), (2, '', 'error: unknown option\n'))
+
+    def test_cli_missing_file(self) -> None:
+        self.assertEqual(cli(['missing-file']), (2, '', 'error: file 1 cannot read file\n'))
+
+    def test_cli_second_file_error_index(self) -> None:
+        self.assertEqual(cli(['samples/clean.ofx', 'missing-file']), (2, '', 'error: file 2 cannot read file\n'))
+
+    def test_cli_empty_stdout_on_error(self) -> None:
+        self.assertEqual(cli(['missing-file'])[1], '')
+
+    def test_loan_sum_large_decimal_exact(self) -> None:
+        self.assertEqual(kinds(statement(row(amount='10000000000000000000000000000.01', extra='<LOANPMTINFO><PRINAMT>10000000000000000000000000000</PRINAMT><INTAMT>.01</INTAMT></LOANPMTINFO>'))), [])
+
+BAD_OUTPUT = 'samples/bad.ofx: missing-acctid: statement 2: account ACCTID is missing or empty\nsamples/bad.ofx: bad-date: record 4: DTPOSTED is not an OFX date\nsamples/bad.ofx: bad-date: record 5: DTPOSTED is not an OFX date\nsamples/bad.ofx: bad-date: record 6: DTPOSTED is not an OFX date\nsamples/bad.ofx: duplicate-fitid: account 000111222/SAMPLE-CHK-1: FITID T1 at records 1 and 2\nsamples/bad.ofx: missing-fitid: record 3: FITID is missing or empty\nsamples/bad.ofx: bad-amount: record 12: TRNAMT is not a decimal amount\nsamples/bad.ofx: bad-correctaction: record 8: CORRECTACTION is not REPLACE or DELETE\nsamples/bad.ofx: dangling-correctfitid: record 7: CORRECTFITID names no FITID of account 000111222/SAMPLE-CHK-1 in the input files\nsamples/bad.ofx: loan-sum-mismatch: record 11: LOANPMTINFO amounts sum to 990.00, TRNAMT is 1000.00\nsamples/bad.ofx: name-and-payee: record 9: both NAME and PAYEE are present\nsamples/bad.ofx: name-too-long: record 10: NAME is longer than 32 characters\nsummary: 12 findings (1 files, 1 accounts, 13 records)\n'
+COMPARE_OUTPUT = 'compare: fitid-conflict: account 000111222/SAMPLE-CHK-1: FITID A2 differs in TRNAMT\ncompare: fitid-conflict: account 000111222/SAMPLE-CHK-1: FITID A3 differs in DTPOSTED\nsummary: 2 findings (2 files, 2 accounts, 9 records)\n'
