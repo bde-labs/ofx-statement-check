@@ -1,3 +1,4 @@
+import sys
 from typing import List, TextIO
 from .check import check_documents
 from .load import InputError, read_text
@@ -22,3 +23,8 @@ def main(argv: List[str], stdout: TextIO, stderr: TextIO) -> int:
     output, code = render(argv, docs, check_documents(docs))
     stdout.write(output)
     return code
+
+
+def main_cli() -> int:
+    """Console-script entry point."""
+    return main(sys.argv[1:], sys.stdout, sys.stderr)
